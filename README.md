@@ -6,7 +6,7 @@ KIIROVPN provides official applications for connecting to the KIIROVPN network a
 
 ## Downloads
 
-- [Official releases](https://github.com/Kiirocoin/KiiroVPN-WWW/releases): Android APK and Windows x64 installers.
+- [Official releases](https://github.com/Kiirocoin/KiiroVPN/releases): Android APK and Windows x64 installers.
 - Stable releases are intended for regular use; Beta releases are marked as pre-releases.
 - Verify the SHA-256 checksum and publisher signature before installation.
 
