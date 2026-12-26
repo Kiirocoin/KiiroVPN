@@ -1,0 +1,110 @@
+name: Publish verified existing Stable releases
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/migrate-verified-stable.yml'
+permissions:
+  contents: write
+concurrency:
+  group: verified-stable-migration
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Kiirocoin/KiiroVPN
+    steps:
+      - name: Download exact approved binaries and publish complete releases
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile
+          from pathlib import Path
+
+          repo = 'Kiirocoin/KiiroVPN'
+          assert os.environ['GITHUB_REPOSITORY'] == repo
+          assert os.environ['GITHUB_REF'] == 'refs/heads/main'
+          approved = [
+              dict(platform='android', channel='stable', latestVersion='1.0.0', buildNumber=51,
+                   filename='kiirovpn-1.0.0-build51-arm64.apk',
+                   sha256='2ed4b66544456aaed793e109bc5244fc7e8f18deee1b8a3c3790353b7ec8e959',
+                   signer='a86d4d7d32de7662156c6149f2e9845e6316d8dc1e23577d02b738b9c5ea2135',
+                   packageId='com.kiirovpn.app', versionCode=2051,
+                   releaseNotes={'en':'Android new 2051 stable release update.',
+                                 'ru':'Android new 2051 stable release update.',
+                                 'zh':'Android new 2051 stable release update.',
+                                 'ar':'Android new 2051 stable release update.'}),
+              dict(platform='windows', channel='stable', latestVersion='1.0.0', buildNumber=35,
+                   filename='kiirovpn-1.0.0-build35-x64-setup.exe',
+                   sha256='1d39d0f4df083531875df6b928a2addde085b849f61ce0316716b8deb5039fff',
+                   signer='NtCom-NT Oy', authenticode='Valid', timestamped=True),
+          ]
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+          def releases():
+              pages=json.loads(gh('api','--paginate','--slurp',f'repos/{repo}/releases?per_page=100'))
+              return [item for page in pages for item in page]
+          def tag(meta):
+              return f"{meta['platform']}-{meta['channel']}-{meta['buildNumber']}"
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          def verify_remote(release, files):
+              assert release['tag_name'] == files[0].parent.name
+              assert not release['prerelease']
+              assets=release['assets']
+              assert len(assets)==len(files), 'Unexpected asset count'
+              for file in files:
+                  matches=[a for a in assets if a['name']==file.name]
+                  assert len(matches)==1, file.name
+                  a=matches[0]
+                  assert a['state']=='uploaded' and a['size']==file.stat().st_size, file.name
+                  assert a['digest']=='sha256:'+digest(file), file.name+' GitHub digest mismatch'
+          with tempfile.TemporaryDirectory() as temp:
+              prepared=[]
+              for meta in approved:
+                  folder=Path(temp)/tag(meta); folder.mkdir()
+                  binary=folder/meta['filename']
+                  url=f"https://kiirovpn.com/downloads/{meta['platform']}/{binary.name}"
+                  subprocess.run(['curl','--disable','--fail','--silent','--show-error',
+                                  '--proto','=https','--connect-timeout','20','--max-time','300',
+                                  '--max-filesize','209715200','--output',str(binary),url],check=True)
+                  assert digest(binary)==meta['sha256'], f'{binary.name}: independent SHA-256 mismatch'
+                  meta['size']=binary.stat().st_size
+                  assert 0<meta['size']<=209715200
+                  manifest=folder/'release.json'
+                  manifest.write_text(json.dumps(meta,indent=2,ensure_ascii=False)+'\n',encoding='utf-8')
+                  sums=folder/'SHA256SUMS'
+                  sums.write_text(f"{meta['sha256']}  {binary.name}\n",encoding='ascii')
+                  prepared.append((meta,[binary,manifest,sums]))
+                  print(f'Preflight {tag(meta)}: independent SHA-256 OK',flush=True)
+              # Do not publish any release until both source binaries have passed.
+              for meta, files in prepared:
+                  release_tag=tag(meta)
+                  existing=[r for r in releases() if r['tag_name']==release_tag]
+                  if existing:
+                      assert len(existing)==1
+                      assert not existing[0]['draft'], 'Existing draft requires manual review; no overwrite'
+                      verify_remote(existing[0],files)
+                      print(f'{release_tag}: already published and exact assets verified',flush=True)
+                      continue
+                  title=f"KIIROVPN {meta['platform'].title()} Stable {meta['latestVersion']} (build {meta['buildNumber']})"
+                  notes='Official signed KIIROVPN installer. Existing verified Stable release migrated without rebuilding. See SHA256SUMS and release.json.'
+                  subprocess.run(['gh','release','create',release_tag,*map(str,files),'--repo',repo,
+                                  '--draft','--target',os.environ['GITHUB_SHA'],'--title',title,
+                                  '--notes',notes,'--latest=false'],check=True)
+                  candidates=[r for r in releases() if r['tag_name']==release_tag]
+                  assert len(candidates)==1 and candidates[0]['draft']
+                  verify_remote(candidates[0],files)
+                  # Publish only after every uploaded file matches its local SHA-256.
+                  rid=candidates[0]['id']
+                  published=json.loads(gh('api','--method','PATCH',f'repos/{repo}/releases/{rid}',
+                                          '-F','draft=false','-f','make_latest=false'))
+                  assert not published['draft']
+                  verify_remote(published,files)
+                  print(published['html_url'],flush=True)
+          PY
